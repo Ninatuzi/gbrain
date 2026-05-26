@@ -249,6 +249,14 @@ export const DIRECTORY_RULES: DirectoryRule[] = [
   { pathPrefix: 'events/', type: 'event', titleStrategy: 'heading', datePattern: 'filename' },
   { pathPrefix: 'meetings/', type: 'meeting', titleStrategy: 'heading', datePattern: 'filename' },
   { pathPrefix: 'media/', type: 'media', titleStrategy: 'heading' },
+  {
+    pathPrefix: 'receipts/',
+    type: 'receipt',
+    source: 'pitstop-truth',
+    tags: ['receipt', 'execution-failure', 'operational-evidence'],
+    datePattern: 'filename',
+    titleStrategy: 'filename-full',
+  },
 
   // Catch-all for any remaining files. The CLI does not write this rule by
   // default; users must pass --include-catch-all so `type: note` means an
