@@ -104,6 +104,22 @@ export class PostgresEngine implements BrainEngine {
    * db.disconnect() and clobber the unrelated module-level connection.
    */
   private _connectionStyle: 'instance' | 'module' | null = null;
+  /**
+   * For module-style connects: did THIS engine instance actually initialize
+   * the singleton, or did it just join an already-live pool? Only the
+   * initializer is allowed to tear the singleton down on disconnect.
+   *
+   * Repro (pre-fix): lint's `resolveLintContentSanity` creates a temp
+   * PostgresEngine to read 4 config keys, calls `engine.connect({})` (no
+   * poolSize → module path). `db.connect()` no-ops because the cycle's
+   * main engine already initialized the singleton. The temp engine sets
+   * `_connectionStyle='module'` regardless. Its `finally { disconnect() }`
+   * then falls through and calls `db.disconnect()` — killing the singleton
+   * mid-cycle. Sync/synthesize/embed phases that run AFTER lint flunk with
+   * "No database connection: connect() has not been called." The bug
+   * surfaces only when the cycle is engine + lint-content-sanity active.
+   */
+  private _ownsModuleSingleton = false;
 
   /**
    * v0.30.1 (Fix 1 + X1 + T5): instance-owned ConnectionManager.
@@ -178,8 +194,14 @@ export class PostgresEngine implements BrainEngine {
       this.connectionManager.setReadPool(this._sql);
     } else {
       // Module-level singleton (backward compat for CLI main engine)
+      const singletonWasLive = db.isConnected();
       await db.connect(config);
       this._connectionStyle = 'module';
+      // Only the initializer owns teardown. Joining an already-live
+      // singleton (e.g. a temp engine reading config keys mid-cycle) must
+      // NOT clobber the shared pool on disconnect. See _ownsModuleSingleton
+      // doc comment for the lint-content-sanity repro.
+      this._ownsModuleSingleton = !singletonWasLive;
 
       // v0.30.1: connection-manager wraps the module singleton.
       if (url) {
@@ -208,8 +230,17 @@ export class PostgresEngine implements BrainEngine {
       return;
     }
     if (this._connectionStyle === 'module') {
-      await db.disconnect();
+      // Only the engine instance that actually initialized the singleton
+      // is allowed to tear it down. A passive sharer (e.g. lint's
+      // resolveLintContentSanity temp engine) silently no-ops here instead
+      // of clobbering the cycle's main engine pool. See _ownsModuleSingleton
+      // doc comment for the repro that caused PRE-FIX sync/synthesize/embed
+      // phases to flunk with "No database connection".
+      if (this._ownsModuleSingleton) {
+        await db.disconnect();
+      }
       this._connectionStyle = null;
+      this._ownsModuleSingleton = false;
     }
     // else: nothing to disconnect (already done or never connected)
   }
@@ -1897,7 +1928,7 @@ export class PostgresEngine implements BrainEngine {
         jitter: BULK_RETRY_OPTS.jitter,
         auditSite,
         signal,
-        onRetry: (attempt, err) => {
+        onRetry: async (attempt, err) => {
           // Compute delay for this attempt for the audit record. withRetry
           // re-computes internally; this mirrors the math so the audit value
           // matches what actually sleeps.
@@ -1906,6 +1937,22 @@ export class PostgresEngine implements BrainEngine {
           auditLogBatchRetry(auditSite, batchSize, attempt, delay, err);
           const msg = err instanceof Error ? err.message : String(err);
           process.stderr.write(`[${auditSite}] connection blip, retrying (attempt ${attempt}/${opts.maxRetries}): ${msg}\n`);
+          // Singleton-null repair: retry-matcher acknowledges
+          // "No database connection" as retryable (PR #1416), but the
+          // historical retry path did not re-establish the pool — all
+          // attempts hit the same null singleton and batches were lost.
+          // withRetry only fires onRetry after isRetryableConnError already
+          // matched, so the err here is always connection-class; mirror the
+          // supervisor pool-restart pattern (minions/supervisor.ts:600).
+          // engine.reconnect() no-ops when _savedConfig is null (module
+          // mode without a saved engine config) so it's safe to call.
+          try {
+            await this.reconnect();
+          } catch (reconnectErr) {
+            process.stderr.write(
+              `[${auditSite}] reconnect failed (will retry against existing pool): ${(reconnectErr as Error).message}\n`,
+            );
+          }
         },
       });
     } catch (err) {
