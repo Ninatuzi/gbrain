@@ -37,6 +37,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync, renameSync, appendF
 import { join, dirname } from 'node:path';
 
 import type { BrainEngine, NewFact, FactVisibility } from '../engine.ts';
+import type { PageType } from '../types.ts';
 import { withPageLock } from '../page-lock.ts';
 import { gbrainPath } from '../config.ts';
 import { upsertFactRow, parseFactsFence } from '../facts-fence.ts';
@@ -115,23 +116,72 @@ function recordWriteFailure(slug: string, sourceId: string, warnings: string[], 
 /**
  * Stub-create body for a new entity page. Minimum frontmatter so the
  * page validates as gbrain-canonical markdown and survives an
- * `importFromFile` round-trip. Type inferred from slug prefix
- * (e.g. `people/alice` → 'person'); unknown prefixes fall back to
- * 'concept' which is the most permissive PageType.
+ * `importFromFile` round-trip. Core entity prefixes get specific page
+ * types, and common organic-knowledge namespaces are enabled by default.
+ * Operators can extend the namespace taxonomy without code changes via
+ * config key `facts.entity_namespaces`, e.g.
+ * `{ "restaurants": "concept", "events": { "type": "event" } }`.
+ *
+ * The separate unprefixed/unknown-prefix guard below is the anti-slop
+ * boundary: configured `restaurants/comal-next-door` is intentional,
+ * while bare `jared` or unknown `widgets/foo` still cannot spawn a
+ * phantom page.
  */
-function stubEntityPage(slug: string): string {
+const CORE_STUB_PAGE_TYPES: Record<string, PageType> = {
+  people: 'person',
+  companies: 'company',
+  deals: 'deal',
+  topics: 'concept',
+  projects: 'project',
+  services: 'project',
+};
+
+const DEFAULT_ENTITY_NAMESPACE_TYPES: Record<string, PageType> = {
+  restaurants: 'concept',
+  appliances: 'concept',
+  venues: 'concept',
+  products: 'concept',
+  events: 'event',
+  ideas: 'concept',
+  neighborhoods: 'concept',
+  trips: 'concept',
+};
+
+function parseEntityNamespaceConfig(raw: string | null): Record<string, PageType> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const out: Record<string, PageType> = {};
+    for (const [prefix, value] of Object.entries(parsed)) {
+      if (!/^[a-z0-9][a-z0-9-]*$/.test(prefix)) continue;
+      const type = typeof value === 'string'
+        ? value
+        : value && typeof value === 'object' && !Array.isArray(value) && typeof (value as { type?: unknown }).type === 'string'
+          ? (value as { type: string }).type
+          : null;
+      if (!type || !/^[a-z][a-z0-9_-]*$/.test(type)) continue;
+      out[prefix] = type;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+async function loadStubPageTypes(engine: BrainEngine): Promise<Record<string, PageType>> {
+  const configured = parseEntityNamespaceConfig(await engine.getConfig('facts.entity_namespaces'));
+  return { ...CORE_STUB_PAGE_TYPES, ...DEFAULT_ENTITY_NAMESPACE_TYPES, ...configured };
+}
+
+function stubEntityPage(slug: string, stubPageTypes: Record<string, PageType>): string {
   const prefix = slug.split('/')[0];
-  const type =
-    prefix === 'people'    ? 'person' :
-    prefix === 'companies' ? 'company' :
-    prefix === 'deals'     ? 'deal' :
-    prefix === 'topics'    ? 'concept' :
-    /* fallback */           'concept';
+  const type = stubPageTypes[prefix] ?? 'concept';
   const tail = slug.split('/').slice(1).join('/');
   const title = tail
     .replace(/[-_/]+/g, ' ')
     .replace(/\b\w/g, c => c.toUpperCase()) || slug;
-  return `---\ntype: ${type}\ntitle: ${title}\nslug: ${slug}\n---\n\n# ${title}\n`;
+  return `---\ntype: ${type}\ntitle: ${title}\nslug: ${slug}\ngraph_role: stub\ngenerated_by: gbrain.extract_facts\n---\n\n# ${title}\n`;
 }
 
 /**
@@ -168,6 +218,7 @@ export async function writeFactsToFence(
 
   const filePath = join(target.localPath, `${target.slug}.md`);
   const tmpPath = `${filePath}.tmp`;
+  const stubPageTypes = await loadStubPageTypes(engine);
 
   return withPageLock(
     target.slug,
@@ -194,7 +245,7 @@ export async function writeFactsToFence(
         // in resolveEntitySlug is sufficient and this guard can be removed.
         // The audit log under `~/.gbrain/audit/stub-guard-YYYY-Www.jsonl`
         // is the operator visibility surface for that retirement decision.
-        if (!target.slug.includes('/')) {
+        if (!target.slug.includes('/') || !(target.slug.split('/')[0] in stubPageTypes)) {
           logStubGuardEvent({
             slug: target.slug,
             source_id: target.sourceId,
@@ -202,13 +253,13 @@ export async function writeFactsToFence(
           });
           // eslint-disable-next-line no-console
           console.warn(
-            `[facts] refusing to stub-create unprefixed entity page slug=${target.slug} — routing to legacy DB-only path. Provide a directory prefix (people/, companies/, etc.) to opt into fence writes.`,
+            `[facts] refusing to stub-create unconfigured entity page slug=${target.slug} — routing to legacy DB-only path. Provide a configured namespace prefix (facts.entity_namespaces) to opt into fence writes.`,
           );
           return { inserted: 0, ids: [], stubGuardBlocked: true };
         }
         // Stub-create the parent directory if it doesn't exist.
         mkdirSync(dirname(filePath), { recursive: true });
-        body = stubEntityPage(target.slug);
+        body = stubEntityPage(target.slug, stubPageTypes);
       }
 
       // 2. Upsert each fact onto the fence in input order. row_num
